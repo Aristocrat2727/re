@@ -1,0 +1,289 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<title>Chat ULTRA FINAL</title>
+<style>
+body{margin:0;background:#0e1621;color:white;font-family:system-ui;display:flex;height:100vh}
+#auth{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center}
+#app{display:none;width:100%;display:flex}
+
+#sidebar{width:260px;background:#17212b;padding:10px;overflow:auto}
+.chatItem{padding:10px;border-bottom:1px solid #0f2433;cursor:pointer;display:flex;gap:10px;align-items:center;justify-content:space-between}
+.avatar{width:32px;height:32px;border-radius:50%}
+.status{width:10px;height:10px;border-radius:50%;display:inline-block;margin-left:5px}
+.online{background:limegreen}
+.offline{background:gray}
+
+#chat{flex:1;display:flex;flex-direction:column}
+#messages{flex:1;overflow:auto;padding:10px}
+
+.msg{padding:8px;margin:5px;border-radius:10px;max-width:70%;cursor:pointer;position:relative}
+.my{background:#2b5278;margin-left:auto}
+.other{background:#1f2c38}
+.meta{font-size:10px;opacity:.6;display:block;text-align:right}
+.replyBox{font-size:11px;color:#aaa;border-left:2px solid #888;padding-left:5px;margin-bottom:5px}
+
+#replyPreview{display:none;background:#1f2c38;padding:5px;border-radius:10px;margin:5px}
+
+input,button{padding:8px;border:none;border-radius:20px;margin:5px}
+button{background:#2b5278;color:white}
+</style>
+</head>
+<body>
+
+<div id="auth">
+  <input id="username" placeholder="username">
+  <button id="login">Start</button>
+</div>
+
+<div id="app">
+<div id="sidebar">
+  <button id="openProfile">Profile</button>
+  <input id="findUser" placeholder="username">
+  <button id="startChat">Start Chat</button>
+  <div id="chats"></div>
+</div>
+
+<div id="chat">
+  <div id="header">Select chat</div>
+  <div id="messages"></div>
+  <div id="replyPreview"></div>
+  <div style="display:flex;align-items:center">
+    <input id="msg" style="flex:1">
+    <button id="send">Send</button>
+    <button id="cancelReply" style="display:none">X</button>
+    <button id="deleteChat">Delete</button>
+    <div id="typingIndicator" style="margin-left:10px;font-size:12px;opacity:.7"></div>
+  </div>
+</div>
+</div>
+
+<script type="module">
+import { initializeApp } from "https://www.gstatic.com/firebasejs/9.22.2/firebase-app.js";
+import {
+getFirestore, doc, setDoc, getDoc, collection, addDoc,
+query, where, getDocs, onSnapshot, orderBy, updateDoc,
+arrayUnion, arrayRemove, deleteDoc, getDocsFromCache
+} from "https://www.gstatic.com/firebasejs/9.22.2/firebase-firestore.js";
+import { getAuth, signInAnonymously, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/9.22.2/firebase-auth.js";
+
+const firebaseConfig = {
+  apiKey: "AIzaSyBuTQ0dOAciBNDYpa6UURAnyaFCDAY7Pio",
+  authDomain: "nita-3d3ca.firebaseapp.com",
+  projectId: "nita-3d3ca"
+};
+
+const app = initializeApp(firebaseConfig);
+const db = getFirestore(app);
+const auth = getAuth(app);
+
+// DOM
+const authDiv = document.getElementById("auth");
+const appDiv = document.getElementById("app");
+const username = document.getElementById("username");
+const login = document.getElementById("login");
+const chats = document.getElementById("chats");
+const findUser = document.getElementById("findUser");
+const startChat = document.getElementById("startChat");
+const messages = document.getElementById("messages");
+const msg = document.getElementById("msg");
+const send = document.getElementById("send");
+const header = document.getElementById("header");
+const replyPreview = document.getElementById("replyPreview");
+const cancelReply = document.getElementById("cancelReply");
+const deleteChatBtn = document.getElementById("deleteChat");
+const typingIndicator = document.getElementById("typingIndicator");
+
+let me=null,currentChat=null,reply=null,typingTimer=null;
+let sendLock=false;
+let unsubscribeMessages=null;
+
+// AUTH
+signInAnonymously(auth);
+onAuthStateChanged(auth, async(user)=>{
+  if(!user) return;
+  const snap=await getDoc(doc(db,"users",user.uid));
+  if(snap.exists()){
+    me={uid:user.uid,...snap.data()};
+    startApp();
+  }
+});
+
+// START
+function startApp(){
+  authDiv.style.display="none";
+  appDiv.style.display="flex";
+  loadChats();
+  updateOnline();
+}
+
+// REGISTER
+login.onclick=async()=>{
+  const name=username.value.trim();
+  if(!name) return;
+
+  const q=query(collection(db,"users"),where("username","==",name));
+  const snap=await getDocs(q);
+  if(!snap.empty){alert("Username taken");return;}
+
+  await setDoc(doc(db,"users",auth.currentUser.uid),{
+    username:name,
+    avatar:"", chats:[], lastSeen:Date.now(), typing:false
+  });
+
+  me={uid:auth.currentUser.uid,username:name};
+  startApp();
+};
+
+// ONLINE / TYPING
+function updateOnline(){
+  setInterval(async()=>{
+    if(me) await updateDoc(doc(db,"users",me.uid),{lastSeen:Date.now()});
+  },4000);
+}
+
+// LOAD CHATS
+async function loadChats(){
+  if(!me) return;
+  const user=await getDoc(doc(db,"users",me.uid));
+  const list=user.data().chats||[];
+  chats.innerHTML="";
+  const addedChats=new Set(); // чтобы не было дубликатов
+
+  for(let id of list){
+    if(addedChats.has(id)) continue;
+    addedChats.add(id);
+
+    const c=await getDoc(doc(db,"chats",id));
+    if(!c.exists()) continue;
+
+    const otherId=c.data().members.find(x=>x!==me.uid);
+    const u=await getDoc(doc(db,"users",otherId));
+    const isOnline=(Date.now()-u.data().lastSeen)<10000;
+
+    const div=document.createElement("div");
+    div.className="chatItem";
+    div.innerHTML=`<span><img class="avatar" src="${u.data().avatar||''}">${u.data().username}</span>
+      <span class="status ${isOnline?'online':'offline'}"></span>`;
+    div.onclick=()=>openChat(id,u.data().username);
+    chats.appendChild(div);
+  }
+}
+
+// CREATE CHAT (без дублей)
+startChat.onclick=async()=>{
+  const name=findUser.value.trim();
+  const q=query(collection(db,"users"),where("username","==",name));
+  const snap=await getDocs(q);
+  if(snap.empty){alert("User not found");return;}
+  const other=snap.docs[0].id;
+  if(other===me.uid){alert("Cannot chat with yourself"); return;}
+
+  const id=[me.uid,other].sort().join("_");
+  const chatDoc=await getDoc(doc(db,"chats",id));
+  if(!chatDoc.exists()){
+    await setDoc(doc(db,"chats",id),{members:[me.uid,other]});
+    await updateDoc(doc(db,"users",me.uid),{chats:arrayUnion(id)});
+    await updateDoc(doc(db,"users",other),{chats:arrayUnion(id)});
+  }
+
+  loadChats();
+  openChat(id, name); // сразу открываем чат
+};
+
+// OPEN CHAT
+function openChat(id,name){
+  currentChat=id;
+  header.innerText=name;
+
+  // Отписка от предыдущих сообщений
+  if(unsubscribeMessages) unsubscribeMessages();
+  messages.innerHTML="";
+  reply=null; replyPreview.style.display="none"; cancelReply.style.display="none";
+
+  const q=query(collection(db,"chats",id,"messages"),orderBy("clientTime"));
+  unsubscribeMessages = onSnapshot(q,(snap)=>{
+    messages.innerHTML="";
+    snap.forEach(m=>{
+      const d=m.data();
+      const div=document.createElement("div");
+      div.className="msg "+(d.sender===me.uid?"my":"other");
+      const time=new Date(d.clientTime).toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'});
+      div.innerHTML=`${d.reply?`<div class="replyBox">${d.reply}</div>`:""}${d.text}<div class="meta">${d.sender===me.uid?(d.read?"✓✓":"✓"):""} ${time}</div>`;
+      div.onclick=()=>{reply=d.text; replyPreview.style.display="block"; cancelReply.style.display="block"; replyPreview.innerText="Reply: "+d.text;}
+      if(d.sender!==me.uid && !d.read){updateDoc(m.ref,{read:true});}
+      messages.appendChild(div);
+    });
+    messages.scroll({top:messages.scrollHeight, behavior:"smooth"});
+  });
+
+  // TYPING INDICATOR
+  const otherId=currentChat.split("_").find(x=>x!==me.uid);
+  const uRef=doc(db,"users",otherId);
+  onSnapshot(uRef, snap=>{
+    if(snap.exists()){
+      typingIndicator.innerText=snap.data().typing?"Typing…":"";
+    }
+  });
+}
+
+// DELETE CHAT
+deleteChatBtn.onclick=async()=>{
+  if(!currentChat) return;
+
+  // Удаляем все сообщения чата
+  const msgCol = collection(db,"chats",currentChat,"messages");
+  const msgSnap = await getDocs(msgCol);
+  for(let m of msgSnap.docs){ await deleteDoc(m.ref); }
+
+  // Удаляем чат из пользователей
+  const chatRef=doc(db,"chats",currentChat);
+  const chatSnap=await getDoc(chatRef);
+  const members=chatSnap.data().members;
+  for(let m of members){ await updateDoc(doc(db,"users",m),{chats:arrayRemove(currentChat)}); }
+
+  // Удаляем сам чат
+  await deleteDoc(chatRef);
+
+  messages.innerHTML=""; header.innerText="Deleted"; currentChat=null;
+  loadChats();
+};
+
+// REPLY CANCEL
+cancelReply.onclick=()=>{reply=null; replyPreview.style.display="none"; cancelReply.style.display="none";};
+
+// SEND MESSAGE
+async function sendMessage(){
+  if(!currentChat || sendLock) return;
+  sendLock=true;
+  setTimeout(()=>sendLock=false,300); // защита от мультиотправки
+
+  const text=msg.value.trim();
+  if(!text) return;
+  await addDoc(collection(db,"chats",currentChat,"messages"),{
+    text, sender:me.uid, clientTime:Date.now(), read:false, reply:reply||null
+  });
+  msg.value=""; reply=null; replyPreview.style.display="none"; cancelReply.style.display="none";
+
+  // TYPING OFF
+  updateDoc(doc(db,"users",me.uid),{typing:false});
+}
+
+// SEND BUTTON
+send.onclick=sendMessage;
+
+// ENTER SEND + TYPING
+msg.addEventListener("keydown",(e)=>{
+  if(e.key==="Enter" && !e.shiftKey){e.preventDefault(); sendMessage();}
+  updateDoc(doc(db,"users",me.uid),{typing:true});
+});
+
+// TYPING OFF после паузы
+msg.addEventListener("keyup",()=>{
+  clearTimeout(typingTimer);
+  typingTimer=setTimeout(()=>{updateDoc(doc(db,"users",me.uid),{typing:false});},1500);
+});
+</script>
+</body>
+</html>
